@@ -290,6 +290,31 @@ uint64_t kv_block_bytes(const QsaShapes& s, int fmt) {
                 : rows * (uint64_t) s.head_dim * 2 * 2;
 }
 
+#if defined(BASALT_BACKEND_HIP)
+// ROCm rejects hipMemset2DAsync across adjacent VMM mappings. Address each row
+// directly so a full cache reset still needs only one launch per layer and array.
+template<class T>
+__global__ void zero_rows_kernel(T* dst, size_t pitch, size_t width, size_t rows) {
+    for (size_t row = blockIdx.x; row < rows; row += gridDim.x)
+        for (size_t i = threadIdx.x; i < width; i += blockDim.x)
+            dst[row * pitch + i] = T{};
+}
+#endif
+
+void kv_zero_rows(void* dst, size_t pitch, size_t width, size_t rows, void* stream) {
+    if (!rows || !width) return;
+    cudaStream_t cs = (cudaStream_t) stream;
+#if defined(BASALT_BACKEND_HIP)
+    const unsigned blocks = (unsigned) std::min<size_t>(rows, 65535);
+    if (((reinterpret_cast<uintptr_t>(dst) | pitch | width) & 15) == 0)
+        zero_rows_kernel<<<blocks, 128, 0, cs>>>((uint4*) dst, pitch / 16, width / 16, rows);
+    else
+        zero_rows_kernel<<<blocks, 128, 0, cs>>>((uint8_t*) dst, pitch, width, rows);
+#else
+    cudaMemset2DAsync(dst, pitch, 0, width, rows, cs);
+#endif
+}
+
 void kv_stream_reset(const KvStreamMap& m, void* stream) {
     reset_kernel<<<128, 256, 0, (cudaStream_t) stream>>>(m);
     check("reset");

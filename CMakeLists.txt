@@ -3565,6 +3565,11 @@ if(BUILD_TESTING)
     basalt_gpu_test(NAME q80_vhead_parity COMMAND q80_vhead_parity 20000 3)
 
 
+    add_executable(kv_zero_rows_test tests/models/qwen4exp/kernels/kv_zero_rows_test.cpp)
+    target_link_libraries(kv_zero_rows_test PRIVATE model_qwen4exp_engine)
+    basalt_gpu_test(NAME kv_zero_rows_test COMMAND kv_zero_rows_test)
+    set_tests_properties(kv_zero_rows_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+
     add_executable(qsa_prompt_attn_parity tests/models/qwen4exp/kernels/qsa_prompt_attn_parity.cpp)
     target_include_directories(qsa_prompt_attn_parity PRIVATE ${_gpu_include_directories})
     target_link_libraries(qsa_prompt_attn_parity PRIVATE model_qwen4exp_kernels model_qwen4exp_prefill ${_gpu_runtime_target})

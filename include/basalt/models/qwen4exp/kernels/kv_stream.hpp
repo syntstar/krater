@@ -24,9 +24,13 @@
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 
+#include <cstddef>
 #include <cstdint>
 
 namespace basalt::kernels {
+
+/// Clear one layer's rows without writing the other tenants of an interleaved KV range.
+void kv_zero_rows(void* dst, size_t pitch, size_t width, size_t rows, void* stream);
 
 /// The host copy of one layer's K/V: device-mapped pointers (UVA) into pinned memory, identity layout
 /// `[block][kv_head][page_size][head_dim]`. All null when the layer is fully resident.
