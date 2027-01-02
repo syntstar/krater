@@ -377,7 +377,8 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     // staged chunks and the gate in the merge, the same bits. A `--kv q4_0`/nvfp4 cache has rotated keys: the
     // merge turns each head's output back by the same Hadamard before gating, so it takes these pools too.
 #if defined(BASALT_BACKEND_HIP)
-    gated_merge = !st.kv_rot && !st.kv_hybrid;
+    const bool rot_merge = st.kv_rot && !st.kv_hybrid && qsa_decode_attn_turns_back();
+    gated_merge = rot_merge || (!st.kv_rot && !st.kv_hybrid);
     chunk_attn = false;
 #else
     gated_merge = !st.kv_hybrid && qsa_dec_attn_supported(pools, s);
@@ -401,7 +402,11 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
                               s, v_.attn_scratch_, v_.attn_, n, cs,
                               gated_merge ? v_.qfull_ : nullptr,
                               gated_merge ? v_.attn32_ : nullptr,
-                              attn_q8 ? v_.xq_ : nullptr);
+                              attn_q8 ? v_.xq_ : nullptr
+#if defined(BASALT_BACKEND_HIP)
+                              , rot_merge
+#endif
+                              );
     }
     stamp(l, 13);
     if ((st.kv_rot || st.kv_hybrid) && !chunk_attn && !gated_merge) fwht256_inplace_cuda(v_.attn_, (int64_t) n * NH, cs);   // back: H^-1 = H
@@ -409,13 +414,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     if (qhalf && !chunk_attn) cudaStreamWaitEvent(cs, v_.qev_[1], 0);
 #endif
     if (gated_merge) {}   // the merge wrote attn32_
-    else if (qb) native_qsa_gate_apply(v_.attn_, v_.qfull_, v_.attn32_,
-                                  (int) (n * NH), (int) HD, cs);
-    else
-    for (int t = 0; t < T; ++t) {
-        native_qsa_gate_apply(v_.attn_ + t * NH * HD, v_.qfull_ + t * NH * 2 * HD, v_.attn32_ + t * NH * HD,
-                              (int) NH, (int) HD, cs);
-    }
+    else native_qsa_gate_apply(v_.attn_, v_.qfull_, v_.attn32_, (int) (n * NH), (int) HD, cs);   // value by value: one launch for every row
     stamp(l, 14);
     PdlScope ps(pdl);   // after the gate kernel
     if (!attn_q8) native_quantize_q8_1(v_.attn32_, v_.xq_, (int) (NH * HD), n, cs);

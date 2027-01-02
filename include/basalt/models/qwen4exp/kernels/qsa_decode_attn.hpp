@@ -42,9 +42,13 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
                           int64_t cap, const QsaShapes& s, float* scratch, float* attn, void* stream);
 
 /// `n_q` queries at once, each with its own selection: q [n_q, n_head, 256], ids [n_q, cap], steps
-/// [n_q, kStepCount], attn [n_q, n_head, 256]; scratch is `n_q` times the single-query size.
+/// [n_q, kStepCount], attn [n_q, n_head, 256]; scratch is `n_q` times the single-query size.  With q_full and attn_gated the
+/// merge also applies the gate, and with xq writes the gated rows' q8_1 blocks.  `rot`: the pools are rotated, and the merge
+/// turns its output back first (only where qsa_decode_attn_turns_back()).  The same bits as the separate kernels.
 void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream,
-                           const float* q_full = nullptr, float* attn_gated = nullptr, void* xq = nullptr);
+                           const float* q_full = nullptr, float* attn_gated = nullptr, void* xq = nullptr,
+                           bool rot = false);
+bool qsa_decode_attn_turns_back();
 
 }  // namespace basalt::kernels

@@ -3,7 +3,10 @@
 // bit for bit that row run alone (one-row call), for whole-prefix and sparse selections, masked pages and mixed segment
 // lengths; and the rows stay close to qsa_decode_attn_batch + native_qsa_gate_apply (FP32; NVFP4's rotated output turned back
 // by the FWHT first).  Then a cold microbench line per window shape.
+// Where qsa_decode_attn_batch gates in its merge (after turning a rotated output back), a window's output, gated rows and
+// q8_1 blocks are bit for bit the separate kernels'.
 //   qsa_verify_attn_parity [iters]
+#include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/qwen4exp/kernels/native_qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
@@ -222,6 +225,18 @@ int main(int argc, char** argv) {
         if (!ok) ++g_fail;
         std::printf("%-24s %2d seg %2d rows ctx %4d: %s, vs FP32 rel %.2e max %.2e  %s\n", w.label, nseg, R, w.ctx,
                     bad ? "MISMATCH vs one-row calls" : "rows bitwise", rel, emax, ok ? "ok" : "FAIL");
+        if (!w.seg && (!fp4 || k::qsa_decode_attn_turns_back())) {
+            k::qsa_decode_attn_batch(q, pools[0], ids, steps, cap, s, scr, attn[2], R, cs);
+            if (fp4) k::fwht256_inplace_cuda(attn[2], (int64_t) R * NH, cs);
+            k::native_qsa_gate_apply(attn[2], qfull, gat[2], R * NH, HD, cs);
+            k::native_quantize_q8_1(gat[2], xq[2], NH * HD, R, cs);
+            k::qsa_decode_attn_batch(q, pools[0], ids, steps, cap, s, scr, attn[1], R, cs, qfull, gat[1], xq[1], fp4);
+            ck(cudaStreamSynchronize(cs), "gated merge");
+            const bool same = down(attn[1], n) == down(attn[2], n) && down(gat[1], n) == down(gat[2], n) &&
+                              down(xq[1], (size_t) R * Q8ROW) == down(xq[2], (size_t) R * Q8ROW);
+            if (!same) ++g_fail;
+            std::printf("    the merge with the gate%s: %s\n", fp4 ? " and the turn back" : "", same ? "the separate kernels' bits" : "MISMATCH  FAIL");
+        }
         if (iters > 0) {   // cold: the L2 flushed before each call
             static unsigned char* flush = dalloc<unsigned char>((size_t) 128 << 20);
             cudaEvent_t e0, e1;

@@ -164,7 +164,9 @@ __global__ void __launch_bounds__(THREADS) krq_chunk_kernel(const float* __restr
     for (int h = 0; h < G; ++h) part_acc[((size_t) slot * G + h) * HD + t] = acc[h];
 }
 
-// attn_merge_kernel with eight chunks in flight
+// attn_merge_kernel with eight chunks in flight.  ROT: a rotated cache's output H o is turned back here (fwht256's
+// butterflies in its order, so its bits): wave j holds elements 32 j + lane, the other seven come through the group's memory.
+template <bool ROT>
 __global__ void __launch_bounds__(HD) krq_merge_kernel(const float* __restrict__ part_acc, const float* __restrict__ part_m,
                                                        const float* __restrict__ part_l, int n_chunks, float* __restrict__ attn,
                                                        long long scratch_stride, const float* __restrict__ q_full,
@@ -202,7 +204,17 @@ __global__ void __launch_bounds__(HD) krq_merge_kernel(const float* __restrict__
             acc = ok ? an : acc;
         }
     }
-    const float out = L > 0.0f ? acc / L : 0.0f;
+    float out = L > 0.0f ? acc / L : 0.0f;
+    if constexpr (ROT) {
+        __shared__ float turned[HD];
+        turned[d] = basalt::kernels::fwht256_lane_bits(out, d & 31, 1.0f / 16.0f);
+        __syncthreads();
+        float reg[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) reg[j] = turned[j * 32 + (d & 31)];
+        basalt::kernels::fwht256_high_bits(reg);
+        out = reg[d >> 5];
+    }
     attn[(size_t) h * HD + d] = out;
     if (q_full != nullptr && attn_gated != nullptr) {
         const size_t gh = (size_t) blockIdx.y * (size_t) gridDim.x + (size_t) h;
@@ -214,8 +226,8 @@ __global__ void __launch_bounds__(HD) krq_merge_kernel(const float* __restrict__
     }
 }
 
-// BASALT_KRATER_QATT: bit 0 the chunks, bit 1 the merge (3)
+// BASALT_KRATER_QATT: bit 0 the chunks, bit 1 the merge, bit 2 the merge turns a rotated cache's output back (7)
 inline int krq_on() {
     const char* e = std::getenv("BASALT_KRATER_QATT");
-    return e != nullptr ? std::atoi(e) : 3;
+    return e != nullptr ? std::atoi(e) : 7;
 }
