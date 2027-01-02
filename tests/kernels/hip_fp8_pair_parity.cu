@@ -3,6 +3,7 @@
 #include "basalt/kernels/fp8_gfx1100.cuh"
 #include "basalt/kernels/fp8_gemm.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -97,10 +98,12 @@ void check_tiles() {
     run(0, 4096);
     run(4096, tokens - 4096);
     check(hipMemcpy(expected.data(), y, bytes, hipMemcpyDeviceToHost));
+    std::vector<uint32_t> reference;   // the 128 tile's, a kernel of its own
     for (int n : {8192, tokens}) {
         check(hipMemcpy(y, actual.data(), bytes, hipMemcpyHostToDevice));
         run(0, n);
         check(hipMemcpy(actual.data(), y, bytes, hipMemcpyDeviceToHost));
+        if (reference.empty()) reference = actual;
         for (size_t i = 0; i < actual.size(); ++i) {
             const auto ref = i < n * rows ? expected[i] : guard;
             if (actual[i] != ref || (i < n * rows && (actual[i] & 0x7f800000u) == 0x7f800000u)) {
@@ -109,6 +112,18 @@ void check_tiles() {
             }
             actual[i] = guard;
         }
+    }
+    // Reads of some hundred tokens take tiles that fetch several K steps ahead. Same sums, no write past the end.
+    for (int n : {344, 345, 703, 704, 1100, 2047, 4095}) {
+        std::fill(actual.begin(), actual.end(), guard);
+        check(hipMemcpy(y, actual.data(), bytes, hipMemcpyHostToDevice));
+        run(0, n);
+        check(hipMemcpy(actual.data(), y, bytes, hipMemcpyDeviceToHost));
+        for (size_t i = 0; i < actual.size(); ++i)
+            if (actual[i] != (i < (size_t) n * rows ? reference[i] : guard)) {
+                std::fprintf(stderr, "%d tokens, index %zu differs from the long tile\n", n, i);
+                std::exit(1);
+            }
     }
     check(hipFree(y));
     check(hipFree(sw));

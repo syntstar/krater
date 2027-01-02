@@ -6,6 +6,13 @@
 #endif
 #include <cstdint>
 
+// At most 120 registers: 12 waves a SIMD, six 256-thread groups a WGP (1536 registers, given out by 24).
+#if defined(__gfx1100__)
+#define BASALT_GFX1100_12_WAVES __attribute__((amdgpu_num_vgpr(120)))
+#else
+#define BASALT_GFX1100_12_WAVES
+#endif
+
 namespace basalt::kernels::gfx1100 {
 
 __device__ __forceinline__ uint16_t pack_e4m3(float2 x) {
@@ -24,6 +31,16 @@ __device__ __forceinline__ uint16_t pack_e4m3(float2 x) {
     }
 #endif
     return __nv_cvt_float2_to_fp8x2(x, __NV_SATFINITE, __NV_E4M3);
+}
+
+// A barrier for data in the LDS only. __syncthreads also drops the L0 cache (gl0_inv), so a loop that reads 32 bytes of a
+// 128-byte line a step would fetch the line four times.
+__device__ __forceinline__ void lds_barrier() {
+#if defined(__gfx1100__)
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+#else
+    __syncthreads();
+#endif
 }
 
 #if defined(__gfx1100__)

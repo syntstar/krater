@@ -493,10 +493,91 @@ bool use_wide_hc_tile(const Fp8A8Gemm& g) {
            std::strncmp(prop.gcnArchName, "gfx1100", 7) == 0;
 }
 
+// Whether the HC down product takes the kernel that fetches ahead (BASALT_KRATER_AHEAD=0: the 64 x 64 tile, as before).
+bool hc_ahead(const Fp8A8Gemm& g) {
+    static const bool on = [] {
+        const char* e = std::getenv("BASALT_KRATER_AHEAD");
+        int device = 0;
+        cudaDeviceProp prop{};
+        return (e == nullptr || std::atoi(e) > 1) && cudaGetDevice(&device) == cudaSuccess &&
+               cudaGetDeviceProperties(&prop, device) == cudaSuccess && std::strncmp(prop.gcnArchName, "gfx1100", 7) == 0;
+    }();
+    return on && g.rows % 64 == 0 && g.k % 128 == 0 && g.tokens <= 8192;
+}
+
+// The 64 x 64 tile of fp8_a8_gemm_wmma_kernel<1> for reads of some hundred to a few thousand tokens: the same sums in the
+// same order.  So few groups do not fill the card, and each stands at the memory's latency once a K step, so the bytes of
+// the next four steps are on their way while one is multiplied.  No register cap: a spill's reload waits for every load.
+__global__ __launch_bounds__(128) void fp8_hc_ahead_kernel(const uint8_t* __restrict__ x, const float* __restrict__ xs,
+                                                           const uint8_t* __restrict__ w, const uint16_t* __restrict__ ws,
+                                                           int rows, int k, int tokens, float* __restrict__ y) {
+#if defined(__gfx1100__)
+    using f16x16 = _Float16 __attribute__((ext_vector_type(16)));
+    constexpr int A = 4;
+    alignas(16) __shared__ _Float16 sa[64][40];
+    alignas(16) __shared__ _Float16 sw[64][40];
+    const int tid = (int) threadIdx.x, wave = tid >> 5, lane = tid & 31, l = lane & 15, half = lane >> 4;
+    const int wm = wave >> 1, wn = wave & 1, lr = tid >> 1, lc = (tid & 1) * 16;
+    const int m0 = (int) blockIdx.y * 64, n0 = (int) blockIdx.x * 64;
+    const uint8_t* px = x + (int64_t) min(m0 + lr, tokens - 1) * k + lc;   // past the end: read, not stored
+    const uint8_t* pw = w + (int64_t) (n0 + lr) * k + lc;
+    uint4 vx[A], vw[A];   // a ring, its places fixed by unrolling: moving a register would wait for its load
+#pragma unroll
+    for (int q = 0; q < A; ++q) {
+        vx[q] = *reinterpret_cast<const uint4*>(px + q * 32);
+        vw[q] = *reinterpret_cast<const uint4*>(pw + q * 32);
+    }
+    fp8_v8f32 acc[2][2] = {};
+#pragma unroll 1
+    for (int kb = 0; kb < k; kb += 32 * A) {
+        const bool more = kb + 32 * A < k;
+#pragma unroll
+        for (int q = 0; q < A; ++q) {
+            gfx1100::unpack_e4m3(vx[q], reinterpret_cast<uint16_t*>(&sa[lr][lc]));
+            gfx1100::unpack_e4m3(vw[q], reinterpret_cast<uint16_t*>(&sw[lr][lc]));
+            gfx1100::lds_barrier();
+            if (more) {
+                vx[q] = *reinterpret_cast<const uint4*>(px + (A + q) * 32);
+                vw[q] = *reinterpret_cast<const uint4*>(pw + (A + q) * 32);
+            }
+#pragma unroll
+            for (int ks = 0; ks < 32; ks += 16) {
+                const auto b0 = *reinterpret_cast<const f16x16*>(&sw[wn * 32 + l][ks]);
+                const auto b1 = *reinterpret_cast<const f16x16*>(&sw[wn * 32 + 16 + l][ks]);
+#pragma unroll
+                for (int mi = 0; mi < 2; ++mi) {
+                    const auto a = *reinterpret_cast<const f16x16*>(&sa[wm * 32 + mi * 16 + l][ks]);
+                    acc[mi][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b0, acc[mi][0]);
+                    acc[mi][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b1, acc[mi][1]);
+                }
+                // the sums are made here: put off, the tiles of every step would be held in registers and spill the ring
+                asm volatile("" : "+v"(acc[0][0]), "+v"(acc[0][1]), "+v"(acc[1][0]), "+v"(acc[1][1]) : : "memory");
+            }
+            gfx1100::lds_barrier();
+        }
+        px += 32 * A;
+        pw += 32 * A;
+    }
+#pragma unroll
+    for (int nj = 0; nj < 2; ++nj) {
+        const int r = n0 + wn * 32 + nj * 16 + l;
+        const float sr = f32_from_bf16(ws[r]);
+#pragma unroll
+        for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int t = m0 + wm * 32 + mi * 16 + half + 2 * i;
+                if (t < tokens) y[(int64_t) t * rows + r] = acc[mi][nj][i] * xs[t] * sr;
+            }
+    }
+#endif
+}
+
 // Qwen4 HC down has only 256 output rows. Long prompts provide enough work
 // for 128x128 tiles, reusing each input across twice as many output columns.
+// A full 16384-token chunk is 256 groups: at 133 registers 240 fit on the card and the last 16 ran on their own.
 template <int Mode, int Tile = 64>
-__global__ __launch_bounds__(Tile * 2) void fp8_a8_gemm_wmma_kernel(
+__global__ BASALT_GFX1100_12_WAVES __launch_bounds__(Tile * 2) void fp8_a8_gemm_wmma_kernel(
     const uint8_t* __restrict__ x, const float* __restrict__ xs,
     const uint8_t* __restrict__ w, const uint16_t* __restrict__ ws,
     int rows, int k, int tokens,
@@ -783,7 +864,7 @@ __global__ __launch_bounds__(Tile * 2) void fp8_a8_gemm_wmma_kernel(
         for (int k0 = 0; k0 < k; k0 += 32) {
             unpack(vx, reinterpret_cast<uint16_t*>(&sa[load_r][load_c]));
             unpack(vw, reinterpret_cast<uint16_t*>(&sw[load_r][load_c]));
-            __syncthreads();
+            gfx1100::lds_barrier();
             if (k0 + 32 < k) load_tile(k0 + 32, vx, vw);
 #pragma unroll
             for (int ks = 0; ks < 32; ks += 16) {
@@ -796,7 +877,7 @@ __global__ __launch_bounds__(Tile * 2) void fp8_a8_gemm_wmma_kernel(
                     acc[mi][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b1, acc[mi][1]);
                 }
             }
-            __syncthreads();
+            gfx1100::lds_barrier();
         }
         float sc_w[2];
         int gr_c[2];
@@ -894,6 +975,9 @@ void fp8_a8_gemm_f32(const Fp8A8Gemm& g, float* y, void* stream) {
         const dim3 grid((g.rows + 127) / 128, (g.tokens + 127) / 128);
         fp8_a8_gemm_wmma_gfx12_kernel<1><<<grid, 256, 0, (cudaStream_t) stream>>>(
             g.x, g.x_scales, g.w, g.w_scales, g.rows, g.k, g.tokens, y, nullptr, nullptr);
+    } else if (hc_ahead(g)) {
+        const dim3 grid(g.rows / 64, (g.tokens + 63) / 64);
+        fp8_hc_ahead_kernel<<<grid, 128, 0, (cudaStream_t) stream>>>(g.x, g.x_scales, g.w, g.w_scales, g.rows, g.k, g.tokens, y);
     } else if (fp8_has_wmma()) {
         const dim3 grid((g.rows + 63) / 64, (g.tokens + 63) / 64);
         fp8_a8_gemm_wmma_kernel<1><<<grid, 128, 0, (cudaStream_t) stream>>>(
