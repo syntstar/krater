@@ -128,10 +128,11 @@ void krater_moe(const NativeExpertLayout& L, const KraterShared& sh, const unsig
                 int64_t cap_groups, int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream);
 /// Krater: the NVFP4 experts of a short prompt read (krater_prefill.cuh).  Group g's rows are [grp_start[g], grp_start[g+1]), all
 /// groups' together [row0, row0 + rows); row e reads token ent_tok[e]'s q8_1 activation and writes row e of `out`.
+/// `wave_rows`: the weight rows a wave takes, 2 or 4 (0: the default); the same bits either way.
 bool krater_prefill_ok(const NativeExpertLayout& L);
 void krater_prefill_experts(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start, int n_groups,
                             const int32_t* ent_tok, int64_t row0, int64_t rows, int64_t cap_entries, const void* x_q8_1,
-                            void* scratch, float* out, void* stream);
+                            void* scratch, float* out, void* stream, int wave_rows = 0);
 /// native_expert_grouped with the SwiGLU limited: gate capped above at `swiglu_limit`, up clamped to
 /// [-swiglu_limit, swiglu_limit] before the product.  Everything else is the same launches.
 void native_expert_grouped_clamped(const NativeExpertLayout& L, float swiglu_limit, const unsigned long long* grp_ptr,
