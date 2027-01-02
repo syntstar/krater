@@ -23,6 +23,7 @@
 // input so the kernels produce NaN on purpose: the case must FAIL, where the max() comparisons alone would pass
 // it (both sides NaN, every difference NaN, memcmp sees identical bits).
 // Usage: qsa_prompt_attn_parity [context=32768] [queries=2048] [reps=5]
+// Append 3 for NVFP4 alone, and --require-union to check the gfx11 union dispatch.
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
@@ -70,7 +71,8 @@ uint64_t fnv1a(const void* p, size_t bytes) {
     return h;
 }
 
-int run(int fmt, int64_t ctx, int64_t nq, int reps) {
+int run(int fmt, int64_t ctx, int64_t nq, int reps, bool require_union = false,
+        k::QsaShapes s = k::qsa_real_shapes()) {
     // fmt 1 int8, 0 fp16, 2 q4_0, 3 NVFP4
     if (fmt == 2 || fmt == 3) {   // Q4_0 and NVFP4 KV need int8 tensor cores: without them the dispatcher keeps the old kernel
         int dev = 0, major = 0;
@@ -83,7 +85,6 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {
             return 0;
         }
     }
-    const k::QsaShapes s = k::qsa_real_shapes();
     const int64_t HD = s.head_dim, NKV = s.n_head_kv, NH = s.n_head, PS = s.page_size;
     const int64_t pages = (ctx + PS - 1) / PS, rows = pages * NKV * PS;
     std::mt19937 rng(1234 + fmt);
@@ -439,6 +440,9 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {
         float *d_union = nullptr, *d_ref = nullptr;
         ck(cudaMalloc(&d_union, uq.size() * 4), "malloc");
         ck(cudaMalloc(&d_ref, uq.size() * 4), "malloc");
+        // A missing write in a partial query tile must fail the finite check.
+        ck(cudaMemset(d_union, 0xff, uq.size() * sizeof(float)), "poison union output");
+        ck(cudaMemset(d_ref, 0xff, uq.size() * sizeof(float)), "poison reference output");
         void* d_us = nullptr;
         const uint64_t ub = k::qsa_prompt_union_scratch_bytes(nq) + (32ull << 20);   // spare: the split walk
         ck(cudaMalloc(&d_us, ub), "malloc");
@@ -465,11 +469,12 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {
         shape = shape0;
         if (!took) {
             std::printf("  the NVFP4 union kernel does not run here (not gfx11, or switched off)\n");
+            union_ok = !require_union;
         } else {
             std::vector<float> un(uq.size()), rf(uq.size());
             ck(cudaMemcpy(un.data(), d_union, un.size() * 4, cudaMemcpyDeviceToHost), "down");
             ck(cudaMemcpy(rf.data(), d_ref, rf.size() * 4, cudaMemcpyDeviceToHost), "down");
-            const size_t badu = nonfinite(un);
+            const size_t badu = nonfinite(un), badr = nonfinite(rf);
             double eu = 0, er = 0, sc = 0, du = 0;
             for (size_t i = 0; i < un.size(); ++i) du = std::max(du, (double) std::fabs(un[i] - rf[i]));
             for (int64_t i = 0; i < nq; i += std::max<int64_t>(1, nq / 16)) {
@@ -500,10 +505,12 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {
                     }
                 }
             }
-            union_ok = badu == 0 && eu <= 1.5e-3 * sc && du <= 2e-3 * sc;
+            union_ok = badu == 0 && badr == 0 && eu <= 1.5e-3 * sc && du <= 2e-3 * sc;
             std::printf("  %s nvfp4 union ctx %lld: vs FP64 union %.3g, per-query %.3g (scale %.3g); union vs per-query %.3g; "
-                        "%zu non-finite; %.3f -> %.3f ms per chunk (%.2fx)\n", union_ok ? "PASS" : "FAIL", (long long) ctx,
-                        eu, er, sc, du, badu, ms_r / reps, ms_u / reps, ms_r / ms_u);
+                        "non-finite %zu union, %zu per-query; %.3f -> %.3f ms per chunk (%.2fx) hash 0x%016llx\n",
+                        union_ok ? "PASS" : "FAIL",
+                        (long long) ctx, eu, er, sc, du, badu, badr, ms_r / reps, ms_u / reps, ms_r / ms_u,
+                        (unsigned long long) fnv1a(un.data(), un.size() * sizeof(float)));
         }
         cudaFree((void*) d_uq); cudaFree(d_union); cudaFree(d_ref); cudaFree(d_us);
     }
@@ -543,7 +550,27 @@ int main(int argc, char** argv) {
     const int reps = argc > 3 ? std::atoi(argv[3]) : 5;
     int fails = 0;
     if (argc > 4 && std::atoi(argv[4]) == 3) {   // LOCAL PATCH: the NVFP4 cases alone
-        for (int64_t c : {ctx, (int64_t) 1500, (int64_t) 2100}) fails += run(3, c, std::min<int64_t>(nq, c < 2048 ? 1500 : c == 2100 ? 256 : nq), reps);
+        const bool require_union = argc > 5 && std::strcmp(argv[5], "--require-union") == 0;
+        if (require_union) {
+#if defined(BASALT_BACKEND_HIP)
+            int dev = 0, major = 0;
+            ck(cudaGetDevice(&dev), "device");
+            ck(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev), "cc");
+            if (major != 11) return 77;
+#else
+            return 77;
+#endif
+            // An incomplete group in the short split walk. With four cells per
+            // page a whole block shares one translation. Check both paths.
+            for (int page_size : {1, 4, 8}) {
+                auto s = k::qsa_real_shapes();
+                s.page_size = page_size;
+                std::printf("NVFP4 union page size %d\n", page_size);
+                fails += run(3, 4096, 61, reps, true, s);
+            }
+        }
+        for (int64_t c : {ctx, (int64_t) 1500, (int64_t) 2100})
+            fails += run(3, c, std::min<int64_t>(nq, c < 2048 ? 1500 : c == 2100 ? 256 : nq), reps, require_union);
         std::printf("FAILURES: %d\n", fails);
         return fails;
     }
